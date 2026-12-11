@@ -27,7 +27,16 @@ STUB
 
 cat > "$BIN/pvesm" <<'STUB'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "path" ]]; then
+  echo "${MOCK_STATE:-/tmp}/snippets/$(basename "${2:-}")"
+  exit 0
+fi
 if [[ "${1:-}" == "status" && "${2:-}" == "--storage" ]]; then
+  exit 0
+fi
+if [[ "${1:-}" == "status" && "$*" == *snippets* ]]; then
+  echo "Name Status Content Volumes"
+  echo "local available snippets 0"
   exit 0
 fi
 if [[ "${1:-}" == "status" ]]; then
@@ -53,15 +62,21 @@ cat > "$BIN/pct" <<'STUB'
 STATE="${MOCK_STATE:?}"
 case "${1:-}" in
   config)
-    if [[ -f "$STATE/created" || -f "$STATE/vmcreated" ]]; then exit 0; else exit 1; fi
+    if [[ -f "$STATE/pct-${2:-}" ]]; then exit 0; else exit 1; fi
     ;;
   status)
-    if [[ -f "$STATE/created" ]]; then exit 0; else exit 1; fi
+    if [[ -f "$STATE/pct-started-${2:-}" ]]; then
+      echo "status: running"; exit 0
+    elif [[ -f "$STATE/pct-${2:-}" ]]; then
+      echo "status: stopped"; exit 0
+    else
+      exit 1
+    fi
     ;;
-  create) echo "created" > "$STATE/created"; echo "[MOCK] pct create $*" ;;
-  start) echo "[MOCK] pct start $*" ;;
+  create) echo "created" > "$STATE/pct-${2:-}"; echo "[MOCK] pct create $*" ;;
+  start) touch "$STATE/pct-started-${2:-}"; echo "[MOCK] pct start $*" ;;
   push) echo "[MOCK] pct push $*"; [[ -f "${3:-}" ]] && cat "${3:-}" ;;
-  reboot) echo "[MOCK] pct reboot $*" ;;
+  reboot) touch "$STATE/pct-started-${2:-}"; echo "[MOCK] pct reboot $*" ;;
   exec)
     shift
     guest="$1"
@@ -85,12 +100,19 @@ cat > "$BIN/qm" <<'STUB'
 STATE="${MOCK_STATE:?}"
 case "${1:-}" in
   config)
-    if [[ -f "$STATE/vmcreated" ]]; then exit 0; else exit 1; fi
+    if [[ -f "$STATE/vm-${2:-}" ]]; then exit 0; else exit 1; fi
     ;;
   status)
-    if [[ -f "$STATE/vmcreated" ]]; then exit 0; else exit 1; fi
+    if [[ -f "$STATE/vm-started-${2:-}" ]]; then
+      echo "status: running"; exit 0
+    elif [[ -f "$STATE/vm-${2:-}" ]]; then
+      echo "status: stopped"; exit 0
+    else
+      exit 1
+    fi
     ;;
-  create) echo "created" > "$STATE/vmcreated"; echo "[MOCK] qm create $*" ;;
+  create) echo "created" > "$STATE/vm-${2:-}"; echo "[MOCK] qm create $*" ;;
+  start) touch "$STATE/vm-started-${2:-}"; echo "[MOCK] qm start $*" ;;
   guest)
     if [[ "${2:-}" == "cmd" ]]; then
       echo '{"result":[{"name":"eth0","ip-addresses":[{"ip-address":"10.20.30.41"}]}]}'
@@ -147,6 +169,21 @@ run_lxc_one_liner() {
     bash -c "$(cat "$ROOT/install/n8n.sh")" n8n.sh --ctid 900 2>&1 | tee "$log"
 }
 
+echo "════ MOCK: Negativtests (Update/Arg-Guards) ════"
+if MOCK_STATE="$STATE" PATH="$BIN:$PATH" bash "$ROOT/install/n8n.sh" --ctid 950 --update >"$TMP/neg-update.log" 2>&1; then
+  echo "FAIL: --update auf nicht-existenter ID lief erfolgreich durch."
+  exit 1
+fi
+sleep 1
+grep -q "braucht einen bestehenden Gast" "$TMP/neg-update.log" || { echo "FAIL: --update-Guard meldet sich nicht."; exit 1; }
+if MOCK_STATE="$STATE" PATH="$BIN:$PATH" bash "$ROOT/install/n8n.sh" --ctid >"$TMP/neg-arg.log" 2>&1; then
+  echo "FAIL: --ctid ohne Wert lief erfolgreich durch."
+  exit 1
+fi
+sleep 1
+grep -q "braucht einen Wert" "$TMP/neg-arg.log" || { echo "FAIL: Arg-Guard meldet fehlenden Wert nicht."; exit 1; }
+echo "NEGATIVTESTS_OK"
+
 echo "════ MOCK: Installation (LXC, Einzeiler-Modus) ════"
 run_lxc_one_liner "$TMP/install.log"
 
@@ -163,9 +200,17 @@ echo "Web-UI nach Reboot:"
 MOCK_STATE="$STATE" PATH="$BIN:$PATH" bash -c 'pct exec 900 -- curl -fs http://localhost:5678/healthz'
 
 echo ""
-echo "════ MOCK: VM-Modus (Smoke) ════"
-MOCK_STATE="$STATE" PATH="$BIN:$PATH" \
-  bash "$ROOT/install/n8n.sh" --ctid 901 --type vm 2>&1 | tail -n 12 || true
+echo "════ MOCK: VM-Modus (mit expliziten Ressourcen, muss fehlschlagen statt still durchlaufen) ════"
+MOCK_STATE="$STATE" VM_IMAGE_PATH="$TMP/vm-image.qcow2" PATH="$BIN:$PATH" \
+  bash "$ROOT/install/n8n.sh" --ctid 901 --type vm --cores 4 --memory 4096 --disk 12 2>&1 \
+  | tee "$TMP/vm.log" | tail -n 12
+
+echo ""
+echo "════ MOCK: Uninstall (darf keine Health-Verifikation erwarten) ════"
+MOCK_STATE="$STATE" MOCK_REPO_INNER="$ROOT/install/n8n-inner.sh" \
+  N8N_INNER="$ROOT/install/n8n-inner.sh" PATH="$BIN:$PATH" \
+  bash -c "$(cat "$ROOT/install/n8n.sh")" n8n.sh --ctid 900 --uninstall 2>&1 \
+  | tee "$TMP/uninstall.log" | tail -n 8
 
 # ── Assertions: Lauf 1 (frischer LXC) ──────────────────────────────
 LOG="$TMP/install.log"
@@ -198,6 +243,14 @@ grep -q "chmod 0644 /etc/hosts" "$LOG" || {
   echo "FAIL: /etc/hosts wird nicht auf 0644 gesetzt (_apt kann es sonst nicht lesen)."
   exit 1
 }
+grep -qF '# n8n-pin' "$LOG" || {
+  echo "FAIL: Pin-Zeilen tragen keinen Cleanup-Marker (# n8n-pin)."
+  exit 1
+}
+grep -qF "/# n8n-pin/d" "$LOG" || {
+  echo "FAIL: Alte Pins werden vor dem Anhängen nicht gelöscht."
+  exit 1
+}
 grep -q "DNS-Pins (Fallback)" "$LOG" || {
   echo "FAIL: Fallback-Pins bei IPv4-losem Host-DNS greifen nicht."
   exit 1
@@ -212,7 +265,9 @@ grep -qE 'Ressourcen   : 2 vCPU / 2048 MB RAM / 8 GB Disk' "$LOG" || {
 # Inner-Installer (wird per pct push übertragen und im Mock mitgecat't):
 for needle in 'systemctl disable --now localdash' 'download.docker.com/linux/debian' \
               'N8N_ENCRYPTION_KEY' 'docker compose pull' 'docker compose up -d' \
-              '/healthz' 'APT::Sandbox::User' 'runuser -u _apt' 'INNER_VERSION'; do
+              '/healthz' 'APT::Sandbox::User' 'runuser -u _apt' 'INNER_VERSION' \
+              'refresh_env_identity' 'docker volume rm n8n_n8n_data' \
+              'systemctl restart docker' 'Unbekannte Option'; do
   grep -qF "$needle" "$LOG" || { echo "FAIL: Inner fehlt: $needle"; exit 1; }
 done
 for forbidden in 'uvicorn' 'npm run build' 'fastapi' 'venv/bin/pip' '/api/health'; do
@@ -236,6 +291,29 @@ if grep -q "pct create" "$LOG2"; then
 fi
 if grep -q "pveam download" "$LOG2"; then
   echo "FAIL: Zweiter Lauf lädt das Template erneut."
+  exit 1
+fi
+
+# ── Assertions: VM-Modus ─────────────────────────────────────────────
+VMLOG="$TMP/vm.log"
+grep -q "INSTALLATION ERFOLGREICH" "$VMLOG" || { echo "FAIL: VM-Lauf nicht erfolgreich."; exit 1; }
+grep -qE 'Ressourcen   : 4 vCPU / 4096 MB RAM / 12 GB Disk' "$VMLOG" || {
+  echo "FAIL: Explizite VM-Ressourcen (--cores/--memory/--disk) wurden überschrieben."
+  exit 1
+}
+if grep -qE 'importdisk.*--format' "$VMLOG"; then
+  echo "FAIL: qm importdisk mit hartem --format (bricht auf local-lvm)."
+  exit 1
+fi
+grep -q 'order=scsi0' "$VMLOG" || { echo "FAIL: VM-Boot-Order fehlt (order=scsi0)."; exit 1; }
+
+# ── Assertions: Uninstall ────────────────────────────────────────────
+ULOG="$TMP/uninstall.log"
+grep -q "n8n ENTFERNT" "$ULOG" || { echo "FAIL: Uninstall-Summary fehlt."; exit 1; }
+# Das Log enthält den Inner-Quelltext (pct push cat) – daher auf das
+# Outer-spezifische Verifikations-Header prüfen, nicht auf Banner-Text.
+if grep -q "Verifiziere Installation" "$ULOG"; then
+  echo "FAIL: Uninstall lief in die Erfolgs-/Health-Verifikation."
   exit 1
 fi
 

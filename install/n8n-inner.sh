@@ -22,10 +22,12 @@ COMPOSE_URL="${RAW_BASE}/${REPO_REF}/docker/docker-compose.yml"
 LOG_FILE="/var/log/${APP}-install-inner.log"
 MODE="install"
 
+BAD_ARG=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --uninstall) MODE="uninstall" ;;
     --update) MODE="update" ;;
+    *) BAD_ARG="$1" ;;
   esac
   shift
 done
@@ -55,6 +57,7 @@ on_error() {
 }
 trap on_error ERR
 
+[[ -z "$BAD_ARG" ]] || { msg_error "Unbekannte Option: ${BAD_ARG} (erlaubt: --update, --uninstall)."; exit 1; }
 [[ "$(id -u)" == "0" ]] || { msg_error "Inner-Installer muss als root laufen."; exit 1; }
 msg_info "Starte n8n-Inner-Installer v${INNER_VERSION} (Modus: ${MODE}, Port ${APP_PORT}) – ${REPO_URL} @ ${REPO_REF}"
 
@@ -97,8 +100,12 @@ fix_dns() {
   local candidates=() ns best_ipv4=""
   for ns in ${DNS_SERVERS:-}; do candidates+=("$ns"); done
   if [[ -f /etc/resolv.conf ]]; then
-    while read -r _ ns; do
-      [[ "$ns" =~ ^(127\.|::1|0\.0\.0\.0) ]] || candidates+=("$ns")
+    # Nur echte nameserver-Zeilen übernehmen – options/search-Zeilen wurden
+    # sonst als "Nameserver" (z. B. "timeout:3") getestet und überschrieben.
+    while read -r kw ns _rest; do
+      [[ "$kw" == "nameserver" ]] || continue
+      [[ "$ns" =~ ^(127\.|::1|0\.0\.0\.0) ]] && continue
+      candidates+=("$ns")
     done < /etc/resolv.conf
   fi
   ns="$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')"
@@ -128,15 +135,20 @@ fix_dns() {
 apply_dns_pins() {
   # shellcheck disable=SC2086  # Wortauftrennung der Pin-Liste ist beabsichtigt
   [[ -n "${DNS_PINS:-}" ]] || return 0
-  local entry host ip pinned=0
+  local entry host ip pinned=0 tmp
   for entry in $DNS_PINS; do
     host="${entry%%=*}"
     ip="${entry#*=}"
     [[ "$host" == "$ip" ]] && continue
-    if ! grep -qE "^[[:space:]]*$(printf '%s' "$ip" | sed 's/\./\\./g')[[:space:]]+${host}([[:space:]]|$)" /etc/hosts; then
-      printf '%s %s\n' "$ip" "$host" >> /etc/hosts
-      pinned=$((pinned + 1))
-    fi
+    # Alte Zeile für DIESEN Host (egal welche IP) zuerst entfernen: glibc
+    # nimmt den ersten Treffer in /etc/hosts, eine veraltete IP würde sonst
+    # neue Pins für immer schatten.
+    tmp="$(mktemp)"
+    awk -v h="$host" '$2 != h {print}' /etc/hosts > "$tmp"
+    cat "$tmp" > /etc/hosts
+    rm -f "$tmp"
+    printf '%s %s # n8n-pin\n' "$ip" "$host" >> /etc/hosts
+    pinned=$((pinned + 1))
   done
   [[ "$pinned" -gt 0 ]] && msg_ok "${pinned} Host-Einträge in /etc/hosts gepinnt."
   chmod 0644 /etc/hosts
@@ -190,22 +202,32 @@ install_docker() {
 }
 
 configure_docker_dns() {
-  local ns dns_list="" daemon="/etc/docker/daemon.json"
+  local ns dns_list="" daemon="/etc/docker/daemon.json" changed=0 dns_line=""
   mkdir -p /etc/docker
   for ns in ${DNS_SERVERS:-}; do dns_list+="\"${ns}\","; done
   dns_list="[${dns_list%,}]"
   if [[ -f "$daemon" ]] && grep -q '"dns"' "$daemon"; then
     msg_info "Behalte bestehende ${daemon}."
   else
+    # Kein leeres "dns": [] schreiben, wenn keine Server übergeben wurden.
+    [[ ${#dns_list} -gt 2 ]] && dns_line="\"dns\": ${dns_list},"
     cat > "$daemon" <<JSON
 {
   "log-driver": "json-file",
   "log-opts": { "max-size": "10m", "max-file": "3" },
-  "dns": ${dns_list}
+  ${dns_line}
+  "experimental": false
 }
 JSON
+    changed=1
   fi
   systemctl enable --now docker
+  # daemon.json wirkt erst nach Neustart – ohne Restart griffe die neue
+  # DNS-/Log-Konfig erst beim Reboot (Install meldete Erfolg mit alter Config).
+  if [[ "$changed" == "1" ]]; then
+    msg_info "Docker-Konfiguration geändert – starte Docker neu."
+    systemctl restart docker
+  fi
   local driver
   driver="$(docker info --format '{{.Driver}}' 2>/dev/null || true)"
   if [[ "$driver" == "vfs" ]]; then
@@ -213,10 +235,50 @@ JSON
   fi
 }
 
+# Setzt/ergänzt KEY=VALUE in der .env (per awk, keine sed-Delimiter-Probleme
+# mit '/' in URLs). Modus/Inode bleiben erhalten (cat > statt mv).
+set_env_var() {
+  local key="$1" value="$2" tmp
+  tmp="$(mktemp)"
+  if grep -q "^${key}=" "$ENV_FILE" 2>/dev/null; then
+    awk -v k="$key" -v v="$value" 'BEGIN{FS="="} $1==k {print k"="v; next} {print}' "$ENV_FILE" > "$tmp"
+  else
+    cat "$ENV_FILE" > "$tmp"
+    printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  fi
+  cat "$tmp" > "$ENV_FILE"
+  rm -f "$tmp"
+}
+
+# Bestehende .env: Encryption-Key und übrige Werte behalten, aber IP-abhängige
+# Einträge auf die aktuelle Gast-IP ziehen. N8N_HOST/WEBHOOK_URL wurden sonst
+# einmalig mit der Erst-IP eingefroren und bei DHCP-Wechsel veraltet.
+refresh_env_identity() {
+  local ip key
+  ip="$(guest_ip)"
+  set_env_var "N8N_HOST" "$ip"
+  set_env_var "WEBHOOK_URL" "http://${ip}:${APP_PORT}/"
+  set_env_var "GENERIC_TIMEZONE" "${TZ_VALUE}"
+  set_env_var "TZ" "${TZ_VALUE}"
+  # Image-Pin nur anfassen, wenn der Nutzer explizit eine Version will –
+  # ein nacktes --update darf eine gepinnte Version nicht auf latest heben.
+  if [[ "${N8N_VERSION}" != "latest" ]]; then
+    set_env_var "N8N_IMAGE" "docker.n8n.io/n8nio/n8n:${N8N_VERSION}"
+  fi
+  if ! grep -q '^N8N_ENCRYPTION_KEY=.\+' "$ENV_FILE" 2>/dev/null; then
+    key="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    set_env_var "N8N_ENCRYPTION_KEY" "$key"
+    msg_warn "Encryption-Key fehlte in der .env – neu erzeugt (alte Credentials sind ohne den ursprünglichen Key nicht lesbar)."
+  fi
+  chmod 0600 "$ENV_FILE"
+  msg_info "Bestehende ${ENV_FILE} aktualisiert (IP ${ip}, Encryption-Key unverändert)."
+}
+
 write_env() {
   mkdir -p "$APP_DIR"
   if [[ -f "$ENV_FILE" ]]; then
     msg_info "Behalte bestehende ${ENV_FILE} (Encryption-Key unverändert)."
+    refresh_env_identity
     return 0
   fi
   local ip key
@@ -275,7 +337,8 @@ YAML
 
 wait_health() {
   local _
-  for _ in $(seq 1 40); do
+  # 90 × 3 s = 270 s: Auf dem 2-GB-LXC braucht n8n beim Erststart teils >2 min.
+  for _ in $(seq 1 90); do
     if curl -fs -m 5 "http://127.0.0.1:${APP_PORT}/healthz" >/dev/null 2>&1; then
       msg_ok "n8n antwortet (HTTP 200 auf /healthz)."
       return 0
@@ -290,6 +353,9 @@ wait_health() {
 if [[ "$MODE" == "uninstall" ]]; then
   if [[ -f "$COMPOSE_FILE" ]] && command -v docker >/dev/null 2>&1; then
     compose down -v || true
+    # Falls 'down' fehlschlug (z. B. Compose-Fehler), bleibt das Daten-Volume
+    # sonst verwaist zurück – der Default-Projektname ist der Ordnername.
+    docker volume rm n8n_n8n_data >/dev/null 2>&1 || true
     msg_ok "Container und Volume entfernt."
   else
     msg_warn "Kein n8n-Stack unter ${APP_DIR} gefunden – nichts zu stoppen."
@@ -303,6 +369,10 @@ if [[ "$MODE" == "update" ]]; then
   [[ -f "$COMPOSE_FILE" ]] || { msg_error "Kein n8n-Stack unter ${APP_DIR} – erst installieren."; exit 1; }
   fix_dns
   apply_dns_pins
+  # Compose-Stand aus dem Repo und IP-Identität der .env mitziehen, sonst
+  # blieben Repo-Änderungen (Env-Vars, Healthcheck) im Update unberücksichtigt.
+  write_env
+  write_compose
   compose pull
   compose up -d
   wait_health

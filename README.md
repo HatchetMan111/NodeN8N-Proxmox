@@ -50,6 +50,17 @@ bash n8n.sh --help
 Umgebungsvariablen: `CT_ID`, `CORES`, `RAM`, `DISK`, `TZ` (Default `Europe/Berlin`),
 `N8N_VERSION` (Default `latest`), `DEBUG=1`.
 
+Hinweise:
+
+- Explizit gesetzte `--cores`/`--memory`/`--disk` (oder Env-Werte) werden auch im
+  VM-Modus respektiert statt mit VM-Defaults überschrieben.
+- `--update`/`--uninstall` verlangen eine bestehende ID (`--ctid`); auf einer
+  frischen ID bricht der Installer ab, statt erst einen Gast anzulegen.
+- Mit `N8N_VERSION=<version>` (z. B. `1.70.0`) + `--update` wird das Image in der
+  `.env` auf diese Version gepinnt; ohne Wert bleibt ein vorhandener Pin erhalten.
+  Bei jedem Lauf werden `N8N_HOST`/`WEBHOOK_URL` in der `.env` auf die aktuelle
+  Gast-IP gezogen (Encryption-Key bleibt unverändert).
+
 ## Was das Script macht
 
 1. Prüft Host/Tools (`pct`, `qm`, `pvesh`, `pvesm`, `pveam`), nimmt die nächste freie ID.

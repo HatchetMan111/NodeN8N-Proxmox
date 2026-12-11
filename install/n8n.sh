@@ -41,6 +41,12 @@ HOST_DNS="$(awk '/^nameserver/{print $2}' /etc/resolv.conf 2>/dev/null \
 # HOST_PINS wird nach den msg_*-Helfern ermittelt (siehe unten).
 
 CT_ID="${CT_ID:-${CTID:-}}"
+# Merken, ob CORES/RAM/DISK vom Nutzer (Env oder Flag) gesetzt wurden –
+# im VM-Modus darf ein expliziter Wert nicht still überschrieben werden.
+CORES_SET=0; RAM_SET=0; DISK_SET=0
+[[ -v CORES ]] && CORES_SET=1
+[[ -v RAM ]] && RAM_SET=1
+[[ -v DISK ]] && DISK_SET=1
 CORES="${CORES:-$DEFAULT_CORES}"
 RAM="${RAM:-$DEFAULT_RAM}"
 DISK="${DISK:-$DEFAULT_DISK}"
@@ -58,6 +64,7 @@ FORWARD_ARGS=""
 EXISTING=0
 CREATED=0
 INNER_TMP=""
+PINS_TMP=""
 CT_IP=""
 
 if [[ -t 1 ]]; then
@@ -70,12 +77,26 @@ msg_info()  { echo -e "${C_BLUE}[INFO]${C_RESET}  $*"; }
 msg_ok()    { echo -e "${C_GREEN}[OK]${C_RESET}    $*"; }
 msg_warn()  { echo -e "${C_YELLOW}[WARN]${C_RESET}  $*"; }
 msg_error() { echo -e "${C_RED}[ERROR]${C_RESET} $*" >&2; }
-die()       { msg_error "$*"; msg_error "Abbruch in Zeile ${LINENO}: ${BASH_COMMAND}"; exit 1; }
+die()       { msg_error "$*"; msg_error "Abbruch bei ${FUNCNAME[1]:-main} Zeile ${BASH_LINENO[0]:-?}: ${BASH_COMMAND}"; exit 1; }
 
 LOG_DIR="/var/log"
 [[ -w "$LOG_DIR" ]] || LOG_DIR="/tmp"
 LOG_FILE="${LOG_DIR}/${APP}-install-$(date +%F-%H%M%S).log"
 exec > >(tee -i "$LOG_FILE") 2>&1
+
+# Root-Passwort sofort nach dem Erstellen ablegen – scheitert der Lauf
+# später, ist der Gast sonst ohne bekanntes Passwort (Konsole unbrauchbar).
+store_root_password() {
+  local pass_store="/root" pass_file
+  [[ -w "$pass_store" ]] || pass_store="${HOME:-$LOG_DIR}"
+  pass_file="${pass_store}/${APP}-root-password"
+  if (umask 077; printf '%s\n' "$PASSWORD_ARG" > "$pass_file") 2>/dev/null; then
+    msg_info "Root-Passwort gemerkt: ${pass_file} (nur root lesbar)"
+  else
+    msg_warn "Root-Passwort konnte nicht gespeichert werden (${pass_file}) – bei Bedarf --password verwenden."
+  fi
+}
+
 msg_info "Logdatei: ${LOG_FILE}"
 [[ "$DEBUG" == "1" ]] && { echo "--- DEBUG: set -x aktiv ---"; set -x; }
 
@@ -144,6 +165,9 @@ cleanup() {
   if [[ -n "${INNER_TMP:-}" && -f "${INNER_TMP:-}" ]]; then
     rm -f "$INNER_TMP"
   fi
+  if [[ -n "${PINS_TMP:-}" && -f "${PINS_TMP:-}" ]]; then
+    rm -f "$PINS_TMP"
+  fi
 }
 trap cleanup EXIT
 
@@ -180,13 +204,19 @@ EOF
 }
 
 while [[ $# -gt 0 ]]; do
+  # Optionen mit Wert: ohne Wert würde $2 unter set -u kryptisch abbrechen.
+  case "$1" in
+    --ctid|--hostname|--type|--cores|--memory|--ram|--disk|--storage|--template-store|--bridge|--password|--ssh-key)
+      [[ $# -ge 2 ]] || die "Option $1 braucht einen Wert (siehe --help)."
+      ;;
+  esac
   case "$1" in
     --ctid) CT_ID="$2"; shift 2;;
     --hostname) HOSTNAME_ARG="$2"; shift 2;;
     --type) TYPE="$2"; shift 2;;
-    --cores) CORES="$2"; shift 2;;
-    --memory|--ram) RAM="$2"; shift 2;;
-    --disk) DISK="$2"; shift 2;;
+    --cores) CORES="$2"; CORES_SET=1; shift 2;;
+    --memory|--ram) RAM="$2"; RAM_SET=1; shift 2;;
+    --disk) DISK="$2"; DISK_SET=1; shift 2;;
     --storage) STORAGE_ARG="$2"; shift 2;;
     --template-store) TEMPLATE_STORE="$2"; shift 2;;
     --bridge) BRIDGE="$2"; shift 2;;
@@ -201,6 +231,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$TYPE" == "lxc" || "$TYPE" == "vm" ]] || die "--type muss lxc oder vm sein (war: $TYPE)."
+[[ "$CORES" =~ ^[0-9]+$ && "$CORES" -ge 1 ]] || die "Ungültige --cores: $CORES"
+[[ "$RAM" =~ ^[0-9]+$ && "$RAM" -ge 128 ]] || die "Ungültiges --memory: $RAM (MB, mind. 128)"
+[[ "$DISK" =~ ^[0-9]+$ && "$DISK" -ge 2 ]] || die "Ungültiges --disk: $DISK (GB, mind. 2)"
+[[ "$HOSTNAME_ARG" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || die "Ungültiger Hostname: $HOSTNAME_ARG"
+[[ "$TZ_VALUE" =~ ^[A-Za-z0-9_+\-/]+$ ]] || die "Ungültige TZ: $TZ_VALUE"
+[[ "$BRIDGE" =~ ^[A-Za-z0-9_.-]+$ ]] || die "Ungültige Bridge: $BRIDGE"
 [[ "$(id -u)" == "0" ]] || die "Bitte als root auf dem Proxmox-Host ausführen."
 for tool in pvesh pvesm pveam; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool nicht gefunden – kein Proxmox-Host?"
@@ -215,13 +251,35 @@ if [[ -z "$CT_ID" ]]; then
   CT_ID="$(pvesh get /cluster/nextid | tr -d '[:space:]')"
   msg_info "Nächste freie ID: ${CT_ID}"
 fi
-[[ "$CT_ID" =~ ^[0-9]+$ ]] || die "Ungültige ID: ${CT_ID}"
+[[ "$CT_ID" =~ ^[0-9]+$ && "$CT_ID" -ge 100 && "$CT_ID" -le 999999999 ]] || die "Ungültige ID: ${CT_ID} (Proxmox: 100–999999999)"
 
-if pct config "$CT_ID" >/dev/null 2>&1 || qm config "$CT_ID" >/dev/null 2>&1; then
-  EXISTING=1
-  msg_warn "ID ${CT_ID} existiert bereits – Update-Modus (kein Neuaufbau)."
+# Bestandsprüfung typgenau: Eine VM-ID darf nicht als LXC (und umgekehrt)
+# "aktualisiert" werden – pct start/qm start würden sonst den falschen Gast treffen.
+if [[ "$TYPE" == "lxc" ]]; then
+  if pct config "$CT_ID" >/dev/null 2>&1; then
+    EXISTING=1
+  elif qm config "$CT_ID" >/dev/null 2>&1; then
+    die "ID ${CT_ID} ist eine VM, kein LXC – mit --type vm aufrufen oder andere ID wählen."
+  else
+    EXISTING=0
+  fi
 else
-  EXISTING=0
+  if qm config "$CT_ID" >/dev/null 2>&1; then
+    EXISTING=1
+  elif pct config "$CT_ID" >/dev/null 2>&1; then
+    die "ID ${CT_ID} ist ein LXC, keine VM – mit --type lxc aufrufen oder andere ID wählen."
+  else
+    EXISTING=0
+  fi
+fi
+if [[ "$EXISTING" == "1" ]]; then
+  msg_warn "ID ${CT_ID} existiert bereits – Update-Modus (kein Neuaufbau)."
+fi
+
+# --update/--uninstall nur auf bestehenden Gast: sonst würde erst ein neuer
+# Gast angelegt und der Inner-Lauf danach scheitern (bzw. einen leeren Gast hinterlassen).
+if [[ "$EXISTING" == "0" && -n "$FORWARD_ARGS" ]]; then
+  die "${FORWARD_ARGS} braucht einen bestehenden Gast – ID mit --ctid angeben (nächste freie ID ${CT_ID} ist keine Installation)."
 fi
 
 # --update/--uninstall bei bereits existierender VM: Inner-Installer kann dort
@@ -231,7 +289,10 @@ if [[ "$TYPE" == "vm" && "$EXISTING" == "1" && -n "$FORWARD_ARGS" ]]; then
 fi
 
 if [[ "$TYPE" == "vm" ]]; then
-  CORES="$VM_CORES"; RAM="$VM_RAM"; DISK="$VM_DISK"
+  # VM-Defaults nur übernehmen, wenn der Nutzer nichts vorgegeben hat.
+  [[ "$CORES_SET" == "1" ]] || CORES="$VM_CORES"
+  [[ "$RAM_SET" == "1" ]] || RAM="$VM_RAM"
+  [[ "$DISK_SET" == "1" ]] || DISK="$VM_DISK"
 fi
 
 if [[ -z "$STORAGE_ARG" ]]; then
@@ -282,13 +343,14 @@ if [[ "$EXISTING" == "0" ]]; then
       --onboot 1 --start 0 --password "$PASSWORD_ARG"
     CREATED=1
     msg_ok "LXC erstellt (unprivilegiert, nesting=1, keyctl=1, onboot=1)."
+    store_root_password
     if [[ -n "$SSH_KEY_ARG" ]]; then
       [[ -f "$SSH_KEY_ARG" ]] || die "SSH-Key nicht gefunden: ${SSH_KEY_ARG}"
       pct exec "$CT_ID" -- mkdir -p /root/.ssh
       pct push "$CT_ID" "$SSH_KEY_ARG" /root/.ssh/authorized_keys
     fi
   else
-    IMAGE_PATH="/var/lib/vz/images/${APP}-debian-12.qcow2"
+    IMAGE_PATH="${VM_IMAGE_PATH:-/var/lib/vz/images/${APP}-debian-12.qcow2}"
     mkdir -p "$(dirname "$IMAGE_PATH")"
     if [[ ! -f "$IMAGE_PATH" ]]; then
       msg_info "Lade Debian-12-Cloud-Image ..."
@@ -299,20 +361,27 @@ if [[ "$EXISTING" == "0" ]]; then
     msg_info "Erstelle VM ${CT_ID} (${HOSTNAME_ARG}): ${CORES} vCPU / ${RAM} MB / ${DISK} GB ..."
     qm create "$CT_ID" --name "$HOSTNAME_ARG" --cores "$CORES" --memory "$RAM" \
       --net0 "virtio,bridge=${BRIDGE}" --onboot 1 --agent enabled=1 --ostype l26
-    qm importdisk "$CT_ID" "$IMAGE_PATH" "$STORAGE_ARG" --format qcow2
-    qm set "$CT_ID" --scsihw virtio-scsi-pci --scsi0 "${STORAGE_ARG}:vm-${CT_ID}-disk-0"
+    # Kein hartes --format qcow2: auf local-lvm (LVM) ist nur raw möglich,
+    # auf dir-Storage entscheidet PVE selbst (qcow2). Format fest verdrahten
+    # ließe den VM-Import auf dem Default-Storage scheitern.
+    qm importdisk "$CT_ID" "$IMAGE_PATH" "$STORAGE_ARG"
+    qm set "$CT_ID" --scsihw virtio-scsi-pci
     qm set "$CT_ID" --scsi0 "${STORAGE_ARG}:vm-${CT_ID}-disk-0,size=${DISK}G"
     qm set "$CT_ID" --ide2 "${STORAGE_ARG}:cloudinit"
-    qm set "$CT_ID" --boot c --bootdisk scsi0
+    qm set "$CT_ID" --boot order=scsi0
     qm set "$CT_ID" --serial0 socket --vga serial0
     qm set "$CT_ID" --ipconfig0 ip=dhcp
     if [[ -n "$SSH_KEY_ARG" ]]; then
       [[ -f "$SSH_KEY_ARG" ]] || die "SSH-Key nicht gefunden: ${SSH_KEY_ARG}"
       qm set "$CT_ID" --sshkeys "$SSH_KEY_ARG"
     fi
-    SNIPPET_DIR="/var/lib/vz/snippets"
-    mkdir -p "$SNIPPET_DIR"
-    SNIPPET_FILE="${SNIPPET_DIR}/${APP}-${CT_ID}.yml"
+    # Snippet-Storage mit 'snippets'-Content suchen statt starr "local"
+    # (auf Hosts ohne snippets-fähiges local schlägt cicustom sonst fehl).
+    SNIPPET_STORAGE="$(pvesm status -content snippets 2>/dev/null | awk 'NR>1 {print $1; exit}')"
+    [[ -n "$SNIPPET_STORAGE" ]] || SNIPPET_STORAGE="$TEMPLATE_STORE"
+    SNIPPET_FILE="$(pvesm path "${SNIPPET_STORAGE}:snippets/${APP}-${CT_ID}.yml" 2>/dev/null || true)"
+    [[ -n "$SNIPPET_FILE" ]] || SNIPPET_FILE="/var/lib/vz/snippets/${APP}-${CT_ID}.yml"
+    mkdir -p "$(dirname "$SNIPPET_FILE")"
     cat > "$SNIPPET_FILE" <<CLOUD
 #cloud-config
 hostname: ${HOSTNAME_ARG}
@@ -377,11 +446,14 @@ if [[ "$TYPE" == "lxc" ]]; then
     PINS_TMP="$(mktemp)"
     printf '# n8n-pins\n' > "$PINS_TMP"
     for _entry in $HOST_PINS; do
-      printf '%s %s\n' "${_entry#*=}" "${_entry%%=*}" >> "$PINS_TMP"
+      # Jede Pin-Zeile trägt den Marker als hosts-Kommentar – so löscht das
+      # sed unten ALLE alten Pins (früher blieb die IP-Zeile stehen und gewann
+      # als erste gegen die neue).
+      printf '%s %s # n8n-pin\n' "${_entry#*=}" "${_entry%%=*}" >> "$PINS_TMP"
     done
     pct push "$CT_ID" "$PINS_TMP" "/tmp/${APP}-pins.txt"
     pct exec "$CT_ID" -- bash -c \
-      "sed -i '/# n8n-pins/d' /etc/hosts && cat /tmp/${APP}-pins.txt >> /etc/hosts && chmod 0644 /etc/hosts && rm -f /tmp/${APP}-pins.txt"
+      "sed -i '/# n8n-pin/d' /etc/hosts && cat /tmp/${APP}-pins.txt >> /etc/hosts && chmod 0644 /etc/hosts && rm -f /tmp/${APP}-pins.txt"
     msg_ok "Download-Hosts (via Host-DNS aufgelöst) in /etc/hosts des LXC gepinnt."
   else
     msg_warn "Keine Host-Pins ermittelbar – Gast nutzt DNS-Fallback aus fix_dns."
@@ -418,19 +490,36 @@ if [[ "$TYPE" == "lxc" ]]; then
     DNS_SERVERS="$HOST_DNS" DNS_PINS="$HOST_PINS" \
     bash "/tmp/${APP}-inner.sh" $FORWARD_ARGS
 else
+  VM_INNER_OK=0
   for _ in $(seq 1 12); do
     if qm guest exec "$CT_ID" -- test -f "/tmp/${APP}-inner.sh" >/dev/null 2>&1; then
+      VM_INNER_OK=1
       break
     fi
     sleep 10
   done
+  [[ "$VM_INNER_OK" == "1" ]] || die "cloud-init hat den Inner-Installer in der VM ${CT_ID} nicht bereitgestellt (Timeout) – Diagnose: qm guest exec ${CT_ID} -- cloud-init status --wait; qm guest exec ${CT_ID} -- journalctl -u cloud-final -n 100 --no-pager"
   msg_info "Warte auf Abschluss der cloud-init-Installation (healthz) ..."
+  VM_HEALTH_OK=0
   for _ in $(seq 1 60); do
     if qm guest exec "$CT_ID" -- curl -fs -m 5 "http://localhost:${APP_PORT}/healthz" >/dev/null 2>&1; then
+      VM_HEALTH_OK=1
       break
     fi
     sleep 10
   done
+  [[ "$VM_HEALTH_OK" == "1" ]] || die "n8n in VM ${CT_ID} nach ~10 min nicht gesund – Diagnose: qm guest exec ${CT_ID} -- journalctl -u cloud-final -n 100 --no-pager; qm guest exec ${CT_ID} -- bash -c 'cd /opt/n8n && docker compose logs --tail=50'"
+fi
+
+# Nach --uninstall gibt es keine Web-UI mehr – Verifikation überspringen
+# statt mit "HTTP-Verifikation fehlgeschlagen" zu enden.
+if [[ "$FORWARD_ARGS" == "--uninstall" ]]; then
+  echo ""
+  echo "════════════════ n8n ENTFERNT ════════════════"
+  echo "  Stack unter /opt/n8n im Gast ${CT_ID} gelöscht (Docker bleibt installiert)."
+  echo "  Log: ${LOG_FILE}"
+  echo "  Gast komplett löschen: $([[ "$TYPE" == "lxc" ]] && echo "pct stop ${CT_ID} && pct destroy ${CT_ID}" || echo "qm stop ${CT_ID} && qm destroy ${CT_ID}")"
+  exit 0
 fi
 msg_ok "Installation im Gast abgeschlossen."
 
@@ -439,7 +528,8 @@ if [[ "$TYPE" == "lxc" ]]; then
   DOCKER_STATE="$(pct exec "$CT_ID" -- systemctl is-active docker 2>/dev/null || true)"
   HEALTH="$(pct exec "$CT_ID" -- curl -fs -m 15 "http://localhost:${APP_PORT}/healthz" 2>/dev/null || true)"
 else
-  DOCKER_STATE="$(qm guest exec "$CT_ID" -- systemctl is-active docker 2>/dev/null | grep -o 'active' | head -n1 || true)"
+  # out-data exakt parsen: ein 'grep active' träfe auch "inactive".
+  DOCKER_STATE="$(qm guest exec "$CT_ID" -- systemctl is-active docker 2>/dev/null | sed -n 's/.*"out-data"[[:space:]]*:[[:space:]]*"\([a-z]*\).*/\1/p' | head -n1 || true)"
   VM_HEALTH_RAW="$(qm guest exec "$CT_ID" -- curl -fs -m 15 "http://localhost:${APP_PORT}/healthz" 2>/dev/null || true)"
   HEALTH="${VM_HEALTH_RAW//\\\"/\"}"
 fi
