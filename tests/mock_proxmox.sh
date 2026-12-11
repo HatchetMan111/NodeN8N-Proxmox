@@ -267,7 +267,8 @@ for needle in 'systemctl disable --now localdash' 'download.docker.com/linux/deb
               'N8N_ENCRYPTION_KEY' 'docker compose pull' 'docker compose up -d' \
               '/healthz' 'APT::Sandbox::User' 'runuser -u _apt' 'INNER_VERSION' \
               'refresh_env_identity' 'docker volume rm n8n_n8n_data' \
-              'systemctl restart docker' 'Unbekannte Option'; do
+              'systemctl restart docker' 'Unbekannte Option' \
+              'eigene Konfiguration' 'N8N_SECURE_COOKIE'; do
   grep -qF "$needle" "$LOG" || { echo "FAIL: Inner fehlt: $needle"; exit 1; }
 done
 for forbidden in 'uvicorn' 'npm run build' 'fastapi' 'venv/bin/pip' '/api/health'; do

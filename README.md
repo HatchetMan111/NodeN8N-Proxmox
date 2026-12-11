@@ -90,6 +90,65 @@ Hinweise:
 Credentials. **Ohne diesen Key sind Backups wertlos** – `.env` immer mitsichern.
 Der Key wird einmalig erzeugt und bei jedem weiteren Lauf unverändert übernommen.
 
+## Produktiv nutzen
+
+### Ersteinrichtung
+
+Beim ersten Aufruf der Web-UI legst du den **Owner-Account** an (E-Mail +
+Passwort) – dieser Account verwaltet die Installation. Weitere Nutzer-Accounts
+legst du danach über die UI an bzw. lädst sie ein. Workflows, Credentials und
+Nodes erklärt die offizielle Doku: https://docs.n8n.io
+
+### Zugriff einrichten
+
+**Variante A – nur LAN/VPN (Standard, empfohlen fürs Heimnetz):**
+Die UI ist unter `http://<gast-ip>:5678` im eigenen Netz bzw. VPN
+(z. B. Tailscale) erreichbar. **Kein Port-Forwarding** im Router auf den Gast –
+HTTP ist unverschlüsselt, die Zugangsdaten liegen zwar verschlüsselt im Volume,
+der Login-Verkehr selbst aber im Klartext.
+
+**Variante B – mit Domain und TLS (Reverse Proxy):**
+Ein Reverse Proxy (Caddy, nginx, Traefik) auf einem anderen Host oder im Gast
+terminiert TLS und leitet auf `<gast-ip>:5678` weiter. Danach in der
+`/opt/n8n/.env` im Gast (Datei bleibt 0600) die Domain eintragen:
+
+```ini
+N8N_HOST=n8n.example.com
+N8N_PROTOCOL=https
+N8N_SECURE_COOKIE=true
+WEBHOOK_URL=https://n8n.example.com/
+# optional, wenn der Proxy im selben Gast läuft:
+N8N_BIND=127.0.0.1
+```
+
+Anschließend im Gast `cd /opt/n8n && docker compose up -d`. Der Installer
+erkennt eigene Domain-Werte in der `.env` und überschreibt sie bei Updates
+**nicht** (nur auto-generierte IP-Werte zieht er auf die aktuelle Gast-IP nach).
+`WEBHOOK_URL` muss zur externen Erreichbarkeit passen, sonst liefern
+Webhook-Workflows falsche Callback-URLs.
+
+Caddy-Beispiel für den Proxy:
+
+```caddyfile
+n8n.example.com {
+	reverse_proxy <gast-ip>:5678
+}
+```
+
+### Updates und Neuinstallation
+
+- **Aktualisieren** (Daten + Encryption-Key bleiben): bestehende ID mit dem
+  Einzeiler erneut laufen lassen oder explizit mit `--update` (siehe oben).
+  Vor Versions-Sprüngen Backup ziehen (nächster Abschnitt).
+- **Echt neu installieren**: Das geht nur mit neuem Gast – ein Lauf mit
+  bekannter ID ist immer ein Update. Also erst den alten Gast zerstören
+  (**Daten gehen verloren**, vorher Backup, falls nötig) und dann neu installieren:
+
+  ```bash
+  pct stop <ID> && pct destroy <ID>     # bzw. qm stop/qm destroy <ID> bei VM
+  bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NodeN8N-Proxmox/main/install/n8n.sh)"
+  ```
+
 ## Backup / Restore
 
 ```bash

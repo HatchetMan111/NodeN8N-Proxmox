@@ -253,11 +253,28 @@ set_env_var() {
 # Bestehende .env: Encryption-Key und übrige Werte behalten, aber IP-abhängige
 # Einträge auf die aktuelle Gast-IP ziehen. N8N_HOST/WEBHOOK_URL wurden sonst
 # einmalig mit der Erst-IP eingefroren und bei DHCP-Wechsel veraltet.
+env_value() {
+  grep "^$1=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-
+}
+
 refresh_env_identity() {
-  local ip key
+  local ip key cur_host cur_hook
   ip="$(guest_ip)"
-  set_env_var "N8N_HOST" "$ip"
-  set_env_var "WEBHOOK_URL" "http://${ip}:${APP_PORT}/"
+  cur_host="$(env_value N8N_HOST)"
+  cur_hook="$(env_value WEBHOOK_URL)"
+  # Nur auto-generierte IP-Werte aktualisieren. Hat der Nutzer die .env für
+  # Reverse-Proxy/TLS auf eine Domain umgestellt, bleibt das unangetastet –
+  # sonst würde jeder Installer-Lauf die Produktiv-Konfig plattmachen.
+  if [[ -z "$cur_host" || "$cur_host" =~ ^([0-9]+\.){3}[0-9]+$ ]]; then
+    set_env_var "N8N_HOST" "$ip"
+  else
+    msg_info "N8N_HOST=${cur_host} ist eine eigene Konfiguration – bleibt unverändert."
+  fi
+  if [[ -z "$cur_hook" || "$cur_hook" =~ ^https?://([0-9]+\.){3}[0-9]+(:[0-9]+)?/?$ ]]; then
+    set_env_var "WEBHOOK_URL" "http://${ip}:${APP_PORT}/"
+  else
+    msg_info "WEBHOOK_URL=${cur_hook} ist eine eigene Konfiguration – bleibt unverändert."
+  fi
   set_env_var "GENERIC_TIMEZONE" "${TZ_VALUE}"
   set_env_var "TZ" "${TZ_VALUE}"
   # Image-Pin nur anfassen, wenn der Nutzer explizit eine Version will –
@@ -287,6 +304,9 @@ write_env() {
   cat > "$ENV_FILE" <<ENV
 N8N_IMAGE=docker.n8n.io/n8nio/n8n:${N8N_VERSION}
 N8N_HOST=${ip}
+N8N_PROTOCOL=http
+N8N_SECURE_COOKIE=false
+N8N_BIND=0.0.0.0
 WEBHOOK_URL=http://${ip}:${APP_PORT}/
 GENERIC_TIMEZONE=${TZ_VALUE}
 TZ=${TZ_VALUE}
@@ -309,12 +329,12 @@ services:
     container_name: n8n
     restart: unless-stopped
     ports:
-      - "5678:5678"
+      - "${N8N_BIND:-0.0.0.0}:5678:5678"
     environment:
       N8N_HOST: ${N8N_HOST}
       N8N_PORT: "5678"
-      N8N_PROTOCOL: http
-      N8N_SECURE_COOKIE: "false"
+      N8N_PROTOCOL: ${N8N_PROTOCOL:-http}
+      N8N_SECURE_COOKIE: ${N8N_SECURE_COOKIE:-false}
       WEBHOOK_URL: ${WEBHOOK_URL}
       GENERIC_TIMEZONE: ${GENERIC_TIMEZONE}
       TZ: ${TZ}
