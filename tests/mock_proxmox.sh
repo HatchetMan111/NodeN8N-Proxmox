@@ -84,6 +84,7 @@ case "${1:-}" in
     [[ "${1:-}" == "--" ]] && shift
     case "${1:-}" in
       hostname) echo "10.20.30.40" ;;
+      grep) echo "mock-sandbox-api-key-1234" ;;
       systemctl) echo "active" ;;
       curl) echo '{"status":"ok","version":"1.0.0"}' ;;
       journalctl) echo "[MOCK] journal" ;;
@@ -206,6 +207,13 @@ MOCK_STATE="$STATE" VM_IMAGE_PATH="$TMP/vm-image.qcow2" PATH="$BIN:$PATH" \
   | tee "$TMP/vm.log" | tail -n 12
 
 echo ""
+echo "════ MOCK: Sandbox-Lauf (--with-sandbox, Dialog-Werte in der Ausgabe) ════"
+MOCK_STATE="$STATE" MOCK_REPO_INNER="$ROOT/install/n8n-inner.sh" \
+  N8N_INNER="$ROOT/install/n8n-inner.sh" PATH="$BIN:$PATH" \
+  bash -c "$(cat "$ROOT/install/n8n.sh")" n8n.sh --ctid 900 --with-sandbox 2>&1 \
+  | tee "$TMP/sandbox.log" | tail -n 20
+
+echo ""
 echo "════ MOCK: Uninstall (darf keine Health-Verifikation erwarten) ════"
 MOCK_STATE="$STATE" MOCK_REPO_INNER="$ROOT/install/n8n-inner.sh" \
   N8N_INNER="$ROOT/install/n8n-inner.sh" PATH="$BIN:$PATH" \
@@ -268,8 +276,10 @@ for needle in 'systemctl disable --now localdash' 'download.docker.com/linux/deb
               '/healthz' 'APT::Sandbox::User' 'runuser -u _apt' 'INNER_VERSION' \
               'refresh_env_identity' 'docker volume rm n8n_n8n_data' \
               'systemctl restart docker' 'Unbekannte Option' \
-              'eigene Konfiguration' 'N8N_SECURE_COOKIE'; do
-  grep -qF "$needle" "$LOG" || { echo "FAIL: Inner fehlt: $needle"; exit 1; }
+              'eigene Konfiguration' 'N8N_SECURE_COOKIE' \
+              'ensure_sandbox_env' 'N8N_SANDBOX_SERVICE_API_KEY' \
+              'sandbox-runner-1' '--profile sandbox'; do
+  grep -qF -- "$needle" "$LOG" || { echo "FAIL: Inner fehlt: $needle"; exit 1; }
 done
 for forbidden in 'uvicorn' 'npm run build' 'fastapi' 'venv/bin/pip' '/api/health'; do
   grep -qF "$forbidden" "$LOG" && { echo "FAIL: LocalDash-Rest: $forbidden"; exit 1; } || true
@@ -307,6 +317,21 @@ if grep -qE 'importdisk.*--format' "$VMLOG"; then
   exit 1
 fi
 grep -q 'order=scsi0' "$VMLOG" || { echo "FAIL: VM-Boot-Order fehlt (order=scsi0)."; exit 1; }
+
+# ── Assertions: Sandbox-Lauf ─────────────────────────────────────────
+SLOG="$TMP/sandbox.log"
+grep -q "Sandbox-Dialog Service-URL: http://sandbox-api:8080" "$SLOG" || {
+  echo "FAIL: Service-URL für den Sandbox-Dialog fehlt in der Ausgabe."
+  exit 1
+}
+grep -q "Sandbox-Dialog API-Key    : mock-sandbox-api-key-1234" "$SLOG" || {
+  echo "FAIL: API-Key für den Sandbox-Dialog fehlt/falsch in der Ausgabe."
+  exit 1
+}
+grep -qE 'Ressourcen   : 2 vCPU / 4096 MB RAM / 16 GB Disk' "$SLOG" || {
+  echo "FAIL: Sandbox-Ressourcen-Bump (4096 MB/16 GB) fehlt."
+  exit 1
+}
 
 # ── Assertions: Uninstall ────────────────────────────────────────────
 ULOG="$TMP/uninstall.log"

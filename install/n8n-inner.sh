@@ -8,7 +8,7 @@ set -euo pipefail
 umask 022
 
 APP="n8n"
-INNER_VERSION="2026-11-18.2-sandbox"
+INNER_VERSION="2026-12-11.3-sandbox-optin"
 APP_PORT="5678"
 APP_DIR="/opt/n8n"
 COMPOSE_FILE="${APP_DIR}/docker-compose.yml"
@@ -16,6 +16,11 @@ ENV_FILE="${APP_DIR}/.env"
 REPO_URL="${REPO_URL:-https://github.com/HatchetMan111/NodeN8N-Proxmox}"
 REPO_REF="${REPO_REF:-main}"
 N8N_VERSION="${N8N_VERSION:-latest}"
+# Optionale Assistant-Sandbox (Outer-Flag --with-sandbox). Version wird nur
+# beim ersten Anlegen in die .env gepinnt; explizites N8N_SANDBOX_VERSION
+# (Outer-Env) überschreibt den Pin, leer = vorhandenen Pin behalten.
+WITH_SANDBOX="${WITH_SANDBOX:-0}"
+SANDBOX_VERSION_PIN="1.19.0"
 TZ_VALUE="${TZ:-Europe/Berlin}"
 RAW_BASE="${REPO_URL/github.com/raw.githubusercontent.com}"
 COMPOSE_URL="${RAW_BASE}/${REPO_REF}/docker/docker-compose.yml"
@@ -61,7 +66,18 @@ trap on_error ERR
 [[ "$(id -u)" == "0" ]] || { msg_error "Inner-Installer muss als root laufen."; exit 1; }
 msg_info "Starte n8n-Inner-Installer v${INNER_VERSION} (Modus: ${MODE}, Port ${APP_PORT}) – ${REPO_URL} @ ${REPO_REF}"
 
-compose() { ( cd "$APP_DIR" && docker compose -f "$COMPOSE_FILE" "$@" ); }
+# Sandbox ist aktiv, wenn der Outer-Lauf es wünscht ODER die .env es schon
+# enthält (Update ohne Flag darf die Sandbox nicht still abschalten).
+sandbox_enabled() {
+  [[ "${WITH_SANDBOX}" == "1" ]] && return 0
+  [[ -f "$ENV_FILE" ]] && grep -q '^N8N_INSTANCE_AI_SANDBOX_ENABLED=true' "$ENV_FILE" 2>/dev/null
+}
+
+compose() {
+  local args=()
+  if sandbox_enabled; then args+=(--profile sandbox); fi
+  ( cd "$APP_DIR" && docker compose -f "$COMPOSE_FILE" "${args[@]}" "$@" )
+}
 
 guest_ip() {
   local ip
@@ -291,6 +307,49 @@ refresh_env_identity() {
   msg_info "Bestehende ${ENV_FILE} aktualisiert (IP ${ip}, Encryption-Key unverändert)."
 }
 
+gen_secret() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+
+# Sandbox-Secrets + Verdrahtung in der .env. Der API-Key ist der Wert, den der
+# Nutzer im Sandbox-Dialog der n8n-UI eintippen muss (zusammen mit der
+# Service-URL http://sandbox-api:8080) – er wird vom Outer-Installer in der
+# Abschlussausgabe angezeigt und zusätzlich auf dem Host unter
+# /root/n8n-sandbox-api-key abgelegt. Hier im Gast bleibt er nur in der .env.
+ensure_sandbox_env() {
+  sandbox_enabled || return 0
+  mkdir -p "$APP_DIR"
+  [[ -f "$ENV_FILE" ]] || return 0
+  msg_warn "Assistant-Sandbox AKTIV (privileged DinD-Runner, Dev/Test – schwache Isolation nach n8n-Doku)."
+  # Versions-Pin: explizite Outer-Env gewinnt, sonst vorhandenen Pin behalten,
+  # sonst unseren Pin schreiben.
+  if [[ -n "${N8N_SANDBOX_VERSION:-}" ]]; then
+    set_env_var "N8N_SANDBOX_VERSION" "${N8N_SANDBOX_VERSION}"
+  elif [[ -z "$(env_value N8N_SANDBOX_VERSION)" ]]; then
+    set_env_var "N8N_SANDBOX_VERSION" "${SANDBOX_VERSION_PIN}"
+  fi
+  local api_key reg_key runner_key
+  api_key="$(env_value N8N_SANDBOX_SERVICE_API_KEY)"
+  [[ -n "$api_key" ]] || api_key="$(gen_secret)"
+  reg_key="$(env_value SANDBOX_RUNNER_REGISTRATION_TOKEN)"
+  [[ -n "$reg_key" ]] || reg_key="$(gen_secret)"
+  runner_key="$(env_value SANDBOX_RUNNER_API_KEYS)"
+  [[ -n "$runner_key" ]] || runner_key="$(gen_secret)"
+  # API- und Runner-Seite müssen sich gegenseitig finden – daher je Secret
+  # beide Namen mit demselben Wert (wie im offiziellen get-n8n.sh).
+  set_env_var "N8N_INSTANCE_AI_SANDBOX_ENABLED" "true"
+  set_env_var "N8N_INSTANCE_AI_SANDBOX_PROVIDER" "n8n-sandbox"
+  set_env_var "N8N_INSTANCE_AI_SANDBOX_API_URL" "http://sandbox-api:8080"
+  set_env_var "N8N_SANDBOX_SERVICE_URL" "http://sandbox-api:8080"
+  set_env_var "SANDBOX_API_KEYS" "${api_key}"
+  set_env_var "N8N_SANDBOX_SERVICE_API_KEY" "${api_key}"
+  set_env_var "SANDBOX_RUNNER_REGISTRATION_TOKEN" "${reg_key}"
+  set_env_var "SANDBOX_API_RUNNER_REGISTRATION_TOKEN" "${reg_key}"
+  set_env_var "SANDBOX_RUNNER_API_KEYS" "${runner_key}"
+  set_env_var "SANDBOX_API_RUNNER_API_KEY" "${runner_key}"
+  chmod 0600 "$ENV_FILE"
+  msg_info "Sandbox-Secrets in ${ENV_FILE} gesetzt (Service-URL http://sandbox-api:8080)."
+  msg_info "Den API-Key zeigt der Outer-Installer am Ende an (Dialog: Service-URL + API-Key)."
+}
+
 write_env() {
   mkdir -p "$APP_DIR"
   if [[ -f "$ENV_FILE" ]]; then
@@ -328,6 +387,10 @@ services:
     image: ${N8N_IMAGE}
     container_name: n8n
     restart: unless-stopped
+    depends_on:
+      sandbox-api:
+        condition: service_healthy
+        required: false
     ports:
       - "${N8N_BIND:-0.0.0.0}:5678:5678"
     environment:
@@ -341,6 +404,10 @@ services:
       N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
       N8N_DIAGNOSTICS_ENABLED: "false"
       N8N_RUNNERS_ENABLED: "true"
+      N8N_INSTANCE_AI_SANDBOX_ENABLED: ${N8N_INSTANCE_AI_SANDBOX_ENABLED:-false}
+      N8N_INSTANCE_AI_SANDBOX_PROVIDER: ${N8N_INSTANCE_AI_SANDBOX_PROVIDER:-}
+      N8N_SANDBOX_SERVICE_URL: ${N8N_SANDBOX_SERVICE_URL:-}
+      N8N_SANDBOX_SERVICE_API_KEY: ${N8N_SANDBOX_SERVICE_API_KEY:-}
     volumes:
       - n8n_data:/home/node/.n8n
     healthcheck:
@@ -349,8 +416,81 @@ services:
       timeout: 5s
       retries: 3
       start_period: 60s
+
+  # Optionale Sandbox für n8n Assistant (nur mit Profil "sandbox", siehe
+  # Installer-Flag --with-sandbox). Die Sandbox führt KI-generierten Code in
+  # einem privileged Docker-in-Docker-Runner aus – das ist nach n8n-Doku nur
+  # Dev/Test mit schwacher Isolation, kein Produktiv-Setup. Für Produktion
+  # empfiehlt n8n den Sandbox-Service mit Sysbox auf Kubernetes oder Daytona.
+  sandbox-certs:
+    profiles: ["sandbox"]
+    image: ghcr.io/n8n-io/n8n-sandbox-service-api:${N8N_SANDBOX_VERSION:-1.19.0}
+    user: '0:0'
+    entrypoint: ['sh', '-c']
+    command:
+      - >
+        bootstrap-mtls.sh --out-dir /tls --api-san sandbox-api
+        --control-san-prefix sandbox-runner --world-readable &&
+        chown -R sandbox-api:sandbox-api /tls/api && chmod -R a+rX /tls
+    environment:
+      NUM_RUNNERS: '1'
+    volumes:
+      - sandbox-tls:/tls
+
+  sandbox-api:
+    profiles: ["sandbox"]
+    image: ghcr.io/n8n-io/n8n-sandbox-service-api:${N8N_SANDBOX_VERSION:-1.19.0}
+    depends_on:
+      sandbox-certs:
+        condition: service_completed_successfully
+    env_file: .env
+    environment:
+      SANDBOX_API_GRPC_TLS_CERT_FILE: /tls/api/grpc-server.crt
+      SANDBOX_API_GRPC_TLS_KEY_FILE: /tls/api/grpc-server.key
+      SANDBOX_API_GRPC_TLS_CLIENT_CA_FILE: /tls/api/ca.crt
+      SANDBOX_API_RUNNER_CONTROL_GRPC_TLS_CA_FILE: /tls/api/ca.crt
+      SANDBOX_API_RUNNER_CONTROL_GRPC_TLS_CERT_FILE: /tls/api/control-grpc-api-client.crt
+      SANDBOX_API_RUNNER_CONTROL_GRPC_TLS_KEY_FILE: /tls/api/control-grpc-api-client.key
+      SANDBOX_API_RUNNER_CONTROL_GRPC_TLS_SERVER_NAME: sandbox-runner-1
+    volumes:
+      - sandbox-tls:/tls:ro
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:8080/healthz']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    # 8080/9090 werden bewusst nicht veröffentlicht – n8n erreicht die
+    # Sandbox-API per Service-Name im Compose-Netz (http://sandbox-api:8080).
+
+  sandbox-runner-1:
+    profiles: ["sandbox"]
+    image: ghcr.io/n8n-io/n8n-sandbox-service-runner-dind:${N8N_SANDBOX_VERSION:-1.19.0}
+    privileged: true
+    depends_on:
+      sandbox-api:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      SANDBOX_RUNNER_API_GRPC_ADDR: sandbox-api:9090
+      SANDBOX_RUNNER_HTTP_BASE_URL: https://sandbox-runner-1:8080
+      SANDBOX_RUNNER_CONTROL_GRPC_LISTEN_ADDR: ':9091'
+      SANDBOX_RUNNER_CONTROL_GRPC_ADVERTISE_ADDR: sandbox-runner-1:9091
+      SANDBOX_RUNNER_ID: runner-1
+      SANDBOX_RUNNER_DOCKER_SANDBOX_IMAGE: ghcr.io/n8n-io/n8n-sandbox-service-sandbox:${N8N_SANDBOX_VERSION:-1.19.0}
+      SANDBOX_RUNNER_REGISTRATION_GRPC_CA_FILE: /tls/runner/ca.crt
+      SANDBOX_RUNNER_REGISTRATION_GRPC_CERT_FILE: /tls/runner/grpc-client.crt
+      SANDBOX_RUNNER_REGISTRATION_GRPC_KEY_FILE: /tls/runner/grpc-client.key
+      SANDBOX_RUNNER_REGISTRATION_GRPC_SERVER_NAME: sandbox-api
+      SANDBOX_RUNNER_CONTROL_GRPC_TLS_CERT_FILE: /tls/runner/control-grpc-server.crt
+      SANDBOX_RUNNER_CONTROL_GRPC_TLS_KEY_FILE: /tls/runner/control-grpc-server.key
+      SANDBOX_RUNNER_CONTROL_GRPC_TLS_CLIENT_CA_FILE: /tls/runner/ca.crt
+    volumes:
+      - sandbox-tls:/tls:ro
+
 volumes:
   n8n_data:
+  sandbox-tls:
 YAML
   fi
 }
@@ -376,6 +516,7 @@ if [[ "$MODE" == "uninstall" ]]; then
     # Falls 'down' fehlschlug (z. B. Compose-Fehler), bleibt das Daten-Volume
     # sonst verwaist zurück – der Default-Projektname ist der Ordnername.
     docker volume rm n8n_n8n_data >/dev/null 2>&1 || true
+    docker volume rm n8n_sandbox-tls >/dev/null 2>&1 || true
     msg_ok "Container und Volume entfernt."
   else
     msg_warn "Kein n8n-Stack unter ${APP_DIR} gefunden – nichts zu stoppen."
@@ -392,6 +533,7 @@ if [[ "$MODE" == "update" ]]; then
   # Compose-Stand aus dem Repo und IP-Identität der .env mitziehen, sonst
   # blieben Repo-Änderungen (Env-Vars, Healthcheck) im Update unberücksichtigt.
   write_env
+  ensure_sandbox_env
   write_compose
   compose pull
   compose up -d
@@ -443,6 +585,7 @@ install_docker
 configure_docker_dns
 
 write_env
+ensure_sandbox_env
 write_compose
 msg_info "Lade n8n-Image (kann einige Minuten dauern) ..."
 pull_ok=0
@@ -462,6 +605,9 @@ echo "════ n8n INSTALLATION ERFOLGREICH ════"
 echo "  URL        : http://$(guest_ip):${APP_PORT}"
 echo "  Compose    : ${COMPOSE_FILE}"
 echo "  Env        : ${ENV_FILE} (0600, Encryption-Key)"
+if sandbox_enabled; then
+  echo "  Sandbox    : http://sandbox-api:8080 (Dialog: diese URL + N8N_SANDBOX_SERVICE_API_KEY aus der .env)"
+fi
 echo "  Update     : bash n8n-inner.sh --update (im Gast)"
 echo "  Uninstall  : bash n8n-inner.sh --uninstall (im Gast)"
 echo "═════════════════════════════════════"

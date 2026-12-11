@@ -2,3 +2,5 @@
 docker/.env
 n8n-root-password
 *root-password*
+n8n-sandbox-api-key
+*sandbox-api-key*

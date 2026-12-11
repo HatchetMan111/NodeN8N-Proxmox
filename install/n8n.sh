@@ -59,6 +59,10 @@ PASSWORD_ARG=""
 SSH_KEY_ARG=""
 DEBUG="${DEBUG:-0}"
 N8N_VERSION="${N8N_VERSION:-latest}"
+WITH_SANDBOX=0
+# Leere Sandbox-Version an den Gast = dortigen Pin behalten; explizit gesetzt
+# (Env auf dem Host) = Pin auf diesen Wert ziehen.
+SANDBOX_VERSION_ENV="${N8N_SANDBOX_VERSION:-}"
 TZ_VALUE="${TZ:-Europe/Berlin}"
 FORWARD_ARGS=""
 EXISTING=0
@@ -196,10 +200,12 @@ Optionen:
   --ssh-key PATH     SSH-Public-Key für root
   --update           n8n-Image/Stack im bestehenden Gast aktualisieren
   --uninstall        n8n-Stack im Gast entfernen (Docker bleibt)
+  --with-sandbox     n8n-Assistant-Sandbox im Stack aktivieren (Dev/Test,
+                     privileged DinD-Runner; URL+API-Key stehen in der Ausgabe)
   --debug            bash -x + vollständige Fehlerkette
   -h, --help         diese Hilfe
 
-Umgebung: CT_ID, CORES, RAM, DISK, TZ, N8N_VERSION, DEBUG=1
+Umgebung: CT_ID, CORES, RAM, DISK, TZ, N8N_VERSION, N8N_SANDBOX_VERSION, DEBUG=1
 EOF
 }
 
@@ -224,6 +230,7 @@ while [[ $# -gt 0 ]]; do
     --ssh-key) SSH_KEY_ARG="$2"; shift 2;;
     --update) FORWARD_ARGS="--update"; shift;;
     --uninstall) FORWARD_ARGS="--uninstall"; shift;;
+    --with-sandbox) WITH_SANDBOX=1; shift;;
     --debug) DEBUG="1"; set -x; shift;;
     -h|--help) usage; exit 0;;
     *) msg_error "Unbekannte Option: $1"; usage; exit 1;;
@@ -237,6 +244,7 @@ done
 [[ "$HOSTNAME_ARG" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || die "Ungültiger Hostname: $HOSTNAME_ARG"
 [[ "$TZ_VALUE" =~ ^[A-Za-z0-9_+\-/]+$ ]] || die "Ungültige TZ: $TZ_VALUE"
 [[ "$BRIDGE" =~ ^[A-Za-z0-9_.-]+$ ]] || die "Ungültige Bridge: $BRIDGE"
+[[ -z "$SANDBOX_VERSION_ENV" || "$SANDBOX_VERSION_ENV" =~ ^[0-9A-Za-z._-]+$ ]] || die "Ungültige N8N_SANDBOX_VERSION: $SANDBOX_VERSION_ENV"
 [[ "$(id -u)" == "0" ]] || die "Bitte als root auf dem Proxmox-Host ausführen."
 for tool in pvesh pvesm pveam; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool nicht gefunden – kein Proxmox-Host?"
@@ -293,6 +301,21 @@ if [[ "$TYPE" == "vm" ]]; then
   [[ "$CORES_SET" == "1" ]] || CORES="$VM_CORES"
   [[ "$RAM_SET" == "1" ]] || RAM="$VM_RAM"
   [[ "$DISK_SET" == "1" ]] || DISK="$VM_DISK"
+fi
+
+if [[ "$WITH_SANDBOX" == "1" ]]; then
+  # Sandbox-Runner (Docker-in-Docker) braucht laut n8n-Doku mind. 4 GB RAM;
+  # die zusätzlichen Images sprengen sonst die 8-GB-Default-Disk. Explizite
+  # Nutzerwerte werden nicht angefasst, nur Defaults angehoben.
+  if [[ "$RAM_SET" != "1" && "$RAM" -lt 4096 ]]; then
+    RAM=4096
+    msg_warn "Sandbox aktiv: RAM auf 4096 MB angehoben (Docker-in-Docker-Runner)."
+  fi
+  if [[ "$DISK_SET" != "1" && "$DISK" -lt 16 ]]; then
+    DISK=16
+    msg_warn "Sandbox aktiv: Disk auf 16 GB angehoben (Sandbox-Images)."
+  fi
+  msg_warn "Sandbox-Runner ist privileged Docker-in-Docker (Dev/Test, schwache Isolation) – nur im dedizierten Gast betreiben."
 fi
 
 if [[ -z "$STORAGE_ARG" ]]; then
@@ -392,7 +415,7 @@ packages:
 runcmd:
   - systemctl enable --now qemu-guest-agent || true
   - curl -fsSL --max-time 120 -o /tmp/${APP}-inner.sh ${INNER_URL}
-  - REPO_URL=${REPO_URL} REPO_REF=${REPO_REF} APP_PORT=${APP_PORT} TZ=${TZ_VALUE} N8N_VERSION=${N8N_VERSION} DNS_SERVERS='${HOST_DNS}' DNS_PINS='${HOST_PINS}' bash /tmp/${APP}-inner.sh ${FORWARD_ARGS}
+  - REPO_URL=${REPO_URL} REPO_REF=${REPO_REF} APP_PORT=${APP_PORT} TZ=${TZ_VALUE} N8N_VERSION=${N8N_VERSION} WITH_SANDBOX=${WITH_SANDBOX} N8N_SANDBOX_VERSION=${SANDBOX_VERSION_ENV} DNS_SERVERS='${HOST_DNS}' DNS_PINS='${HOST_PINS}' bash /tmp/${APP}-inner.sh ${FORWARD_ARGS}
 CLOUD
     qm set "$CT_ID" --cicustom "user=${SNIPPET_STORAGE}:snippets/${APP}-${CT_ID}.yml"
     CREATED=1
@@ -487,6 +510,7 @@ if [[ "$TYPE" == "lxc" ]]; then
   # shellcheck disable=SC2086  # FORWARD_ARGS ist bewusst unquoted (0/1 Argument)
   pct exec "$CT_ID" -- env REPO_URL="$REPO_URL" REPO_REF="$REPO_REF" \
     APP_PORT="$APP_PORT" TZ="$TZ_VALUE" N8N_VERSION="$N8N_VERSION" DEBUG="$DEBUG" \
+    WITH_SANDBOX="$WITH_SANDBOX" N8N_SANDBOX_VERSION="$SANDBOX_VERSION_ENV" \
     DNS_SERVERS="$HOST_DNS" DNS_PINS="$HOST_PINS" \
     bash "/tmp/${APP}-inner.sh" $FORWARD_ARGS
 else
@@ -555,6 +579,24 @@ printf '%s' "$HEALTH" | grep -q '"status":"ok"' && HEALTH_OK=1
 }
 msg_ok "n8n antwortet (HTTP 200 auf localhost:${APP_PORT}/healthz)."
 
+# Sandbox-Werte für den UI-Dialog aus dem Gast holen (nur wenn gewünscht).
+# Der Key liegt im Gast in /opt/n8n/.env (0600) – ausgegeben wird er hier,
+# weil der Nutzer ihn in den „Add a code sandbox“-Dialog eintippen muss.
+SANDBOX_API_KEY_OUT=""
+if [[ "$WITH_SANDBOX" == "1" ]]; then
+  if [[ "$TYPE" == "lxc" ]]; then
+    SANDBOX_API_KEY_OUT="$(pct exec "$CT_ID" -- grep -oP '^N8N_SANDBOX_SERVICE_API_KEY=\K.*' /opt/n8n/.env 2>/dev/null || true)"
+  else
+    SANDBOX_API_KEY_OUT="$(qm guest exec "$CT_ID" -- grep -oP '^N8N_SANDBOX_SERVICE_API_KEY=\K.*' /opt/n8n/.env 2>/dev/null | sed -n 's/.*"out-data"[[:space:]]*:[[:space:]]*"\([^\\"]*\).*/\1/p' | head -n1 || true)"
+  fi
+  SANDBOX_API_KEY_OUT="$(printf '%s' "$SANDBOX_API_KEY_OUT" | tr -d '[:space:]')"
+  if [[ -n "$SANDBOX_API_KEY_OUT" ]]; then
+    SANDBOX_KEY_STORE="/root"
+    [[ -w "$SANDBOX_KEY_STORE" ]] || SANDBOX_KEY_STORE="${HOME:-$LOG_DIR}"
+    (umask 077; printf '%s\n' "$SANDBOX_API_KEY_OUT" > "${SANDBOX_KEY_STORE}/n8n-sandbox-api-key") 2>/dev/null || true
+  fi
+fi
+
 echo ""
 echo "════════════════ INSTALLATION ERFOLGREICH ════════════════"
 echo "  App          : ${APP_DISPLAY} – Workflow-Automation (Docker Compose, SQLite)"
@@ -564,6 +606,16 @@ echo "  Ressourcen   : ${CORES} vCPU / ${RAM} MB RAM / ${DISK} GB Disk"
 echo "  Web UI       : http://${CT_IP}:${APP_PORT}"
 echo "  Health       : http://${CT_IP}:${APP_PORT}/healthz"
 echo "  Stack        : /opt/n8n (docker-compose.yml + .env mit Encryption-Key)"
+if [[ "$WITH_SANDBOX" == "1" ]]; then
+  echo "  Assistant-Sandbox: aktiviert (Dev/Test, privileged Runner)"
+  echo "  Sandbox-Dialog Service-URL: http://sandbox-api:8080"
+  if [[ -n "$SANDBOX_API_KEY_OUT" ]]; then
+    echo "  Sandbox-Dialog API-Key    : ${SANDBOX_API_KEY_OUT}"
+    echo "  API-Key-Ablage            : ${SANDBOX_KEY_STORE:-/root}/n8n-sandbox-api-key (Host, 0600) + /opt/n8n/.env im Gast"
+  else
+    echo "  Sandbox-Dialog API-Key    : (nicht ermittelt – im Gast: grep N8N_SANDBOX_SERVICE_API_KEY /opt/n8n/.env)"
+  fi
+fi
 if [[ "$CREATED" == "1" && "$TYPE" == "lxc" && -n "$PASSWORD_ARG" ]]; then
   PASS_STORE="/root"
   [[ -w "$PASS_STORE" ]] || PASS_STORE="${HOME:-$LOG_DIR}"

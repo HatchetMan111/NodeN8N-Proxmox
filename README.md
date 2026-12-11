@@ -31,6 +31,7 @@ bash n8n.sh --ctid 150 --hostname NodN8N --cores 2 --memory 2048 --disk 8 \
 bash n8n.sh --type vm --ctid 151    # VM statt LXC (cloud-init)
 bash n8n.sh --ctid 150 --update     # n8n-Image im bestehenden Gast aktualisieren
 bash n8n.sh --ctid 150 --uninstall  # n8n-Stack im Gast entfernen (Docker bleibt)
+bash n8n.sh --ctid 150 --with-sandbox  # Assistant-Sandbox mit aktivieren (Dev/Test)
 bash n8n.sh --debug                 # bash -x + komplette Fehlerkette
 bash n8n.sh --help
 ```
@@ -45,10 +46,11 @@ bash n8n.sh --help
 | `--password`, `--ssh-key` | Zugang zum Gast | zufällig (Datei unter `/root/`) / keiner |
 | `--update` | `docker compose pull && up -d` im Gast | – |
 | `--uninstall` | Container + Volume + `/opt/n8n` löschen | – |
+| `--with-sandbox` | Assistant-Sandbox (Profile `sandbox`) mit ausbringen; RAM/Disk-Defaults werden auf 4096 MB/16 GB angehoben | aus |
 | `--debug` | `bash -x`, volle Fehlerkette | aus |
 
 Umgebungsvariablen: `CT_ID`, `CORES`, `RAM`, `DISK`, `TZ` (Default `Europe/Berlin`),
-`N8N_VERSION` (Default `latest`), `DEBUG=1`.
+`N8N_VERSION` (Default `latest`), `N8N_SANDBOX_VERSION`, `DEBUG=1`.
 
 Hinweise:
 
@@ -134,6 +136,33 @@ n8n.example.com {
 	reverse_proxy <gast-ip>:5678
 }
 ```
+
+### Assistant-Sandbox (optional, nur für n8n Assistant)
+
+Für den KI-Assistenten im Editor („Add a code sandbox“) ist die Sandbox nötig –
+für klassische Workflows ist sie es **nicht**, der Dialog kann dann einfach
+übersprungen werden. Mit `--with-sandbox` bringt der Installer den
+Bündel-Sandbox-Stack von n8n (`sandbox-api` + privileged Docker-in-Docker-Runner)
+im selben Compose-Netz mit aus und generiert die Secrets. **Achtung:** Das ist
+laut n8n-Doku Entwicklung/Test mit schwacher Isolation (privileged Runner) –
+für Produktion empfiehlt n8n den Sandbox-Service mit Sysbox auf Kubernetes
+oder Daytona. Der Installer gibt in der Abschlussausgabe die Werte für den
+Dialog aus:
+
+```
+Assistant-Sandbox: aktiviert (Dev/Test, privileged Runner)
+Sandbox-Dialog Service-URL: http://sandbox-api:8080
+Sandbox-Dialog API-Key    : <64-stelliger Hex-Key>
+```
+
+Diese beiden Werte trägst du in den Dialog ein (Service-URL ist der interne
+Compose-DNS-Name, kein Platzhalter aus dem Dialog). Der Key liegt zusätzlich
+im Gast in `/opt/n8n/.env` (`N8N_SANDBOX_SERVICE_API_KEY`, 0600) und auf dem
+Host unter `/root/n8n-sandbox-api-key`. Für den Assistant brauchst du außerdem
+einen LLM-Key (OpenRouter/Anthropic/OpenAI) – den trägst du wie in der
+n8n-Doku beschrieben ein. Ohne `--with-sandbox` wird die Sandbox nicht
+mitinstalliert; ein späterer Lauf mit `--ctid <ID> --with-sandbox` aktiviert
+sie nachträglich (bestehende Secrets/Daten bleiben).
 
 ### Updates und Neuinstallation
 
