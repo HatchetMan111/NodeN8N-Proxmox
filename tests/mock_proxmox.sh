@@ -62,7 +62,13 @@ cat > "$BIN/pct" <<'STUB'
 STATE="${MOCK_STATE:?}"
 case "${1:-}" in
   config)
-    if [[ -f "$STATE/pct-${2:-}" ]]; then exit 0; else exit 1; fi
+    if [[ -f "$STATE/pct-${2:-}" ]]; then
+      echo "memory: 2048"
+      echo "rootfs: local-lvm:vm-${2:-}-disk-0,size=8G"
+      exit 0
+    else
+      exit 1
+    fi
     ;;
   status)
     if [[ -f "$STATE/pct-started-${2:-}" ]]; then
@@ -101,7 +107,13 @@ cat > "$BIN/qm" <<'STUB'
 STATE="${MOCK_STATE:?}"
 case "${1:-}" in
   config)
-    if [[ -f "$STATE/vm-${2:-}" ]]; then exit 0; else exit 1; fi
+    if [[ -f "$STATE/vm-${2:-}" ]]; then
+      echo "memory: 2048"
+      echo "scsi0: local-lvm:vm-${2:-}-disk-0,size=8G"
+      exit 0
+    else
+      exit 1
+    fi
     ;;
   status)
     if [[ -f "$STATE/vm-started-${2:-}" ]]; then
@@ -330,6 +342,14 @@ grep -q "Sandbox-Dialog API-Key    : mock-sandbox-api-key-1234" "$SLOG" || {
 }
 grep -qE 'Ressourcen   : 2 vCPU / 4096 MB RAM / 16 GB Disk' "$SLOG" || {
   echo "FAIL: Sandbox-Ressourcen-Bump (4096 MB/16 GB) fehlt."
+  exit 1
+}
+grep -q "pct set 900 --memory 4096" "$SLOG" || {
+  echo "FAIL: RAM wurde auf dem Bestandsgast nicht per pct set angehoben."
+  exit 1
+}
+grep -q "pct resize 900 rootfs 16G" "$SLOG" || {
+  echo "FAIL: Disk wurde auf dem Bestandsgast nicht per pct resize vergrößert."
   exit 1
 }
 

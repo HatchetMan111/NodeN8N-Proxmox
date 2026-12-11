@@ -58,6 +58,9 @@ on_error() {
   msg_error "Exit   : ${ec}"
   [[ -x /usr/bin/docker ]] && docker ps -a 2>&1 | head -n 10
   msg_error "Log: ${LOG_FILE}"
+  # Prozess-Substitution (tee) beim abrupten Exit leerlaufen lassen, sonst
+  # geht genau diese Fehlerausgabe im pct-exec-Pipe verloren.
+  sleep 1
   exit "$ec"
 }
 trap on_error ERR
@@ -270,7 +273,11 @@ set_env_var() {
 # Einträge auf die aktuelle Gast-IP ziehen. N8N_HOST/WEBHOOK_URL wurden sonst
 # einmalig mit der Erst-IP eingefroren und bei DHCP-Wechsel veraltet.
 env_value() {
-  grep "^$1=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-
+  # Fehlender Key ist KEIN Fehler (leere Ausgabe): Ohne || true endet die
+  # Pipeline per pipefail mit Exit 1 und killt per set -e jeden Lauf, der
+  # einen noch nicht existierenden Sandbox-Key abfragt (genau der
+  # --with-sandbox-Erstanlauf).
+  grep "^$1=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- || true
 }
 
 refresh_env_identity() {

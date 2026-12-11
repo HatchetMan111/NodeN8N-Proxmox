@@ -318,6 +318,36 @@ if [[ "$WITH_SANDBOX" == "1" ]]; then
   msg_warn "Sandbox-Runner ist privileged Docker-in-Docker (Dev/Test, schwache Isolation) – nur im dedizierten Gast betreiben."
 fi
 
+# Bestandsgast + Sandbox: Die angehobenen Ressourcen müssen auch wirklich auf
+# den Gast – pct create greift bei existierender ID nicht. Anwenden, aber bei
+# PVE-Widerstand nur warnen (manuell nachziehbar) statt den Lauf zu killen.
+if [[ "$WITH_SANDBOX" == "1" && "$EXISTING" == "1" ]]; then
+  if [[ "$TYPE" == "lxc" ]]; then
+    _cur_mem="$(pct config "$CT_ID" 2>/dev/null | awk -F': *' '/^memory:/{print $2; exit}')"
+    if [[ "$_cur_mem" =~ ^[0-9]+$ ]] && [[ "$_cur_mem" -lt "$RAM" ]]; then
+      pct set "$CT_ID" --memory "$RAM" 2>/dev/null \
+        || msg_warn "RAM-Anhebung auf ${RAM} MB fehlgeschlagen – bitte manuell: pct set ${CT_ID} --memory ${RAM} (wirkt ggf. erst nach Gast-Neustart)."
+    fi
+    _cur_disk="$(pct config "$CT_ID" 2>/dev/null | sed -n 's/.*rootfs:.*size=\([0-9]\+\)G.*/\1/p' | head -n1)"
+    if [[ "$_cur_disk" =~ ^[0-9]+$ ]] && [[ "$_cur_disk" -lt "$DISK" ]]; then
+      pct resize "$CT_ID" rootfs "${DISK}G" 2>/dev/null \
+        || msg_warn "Disk-Vergrößerung auf ${DISK} GB fehlgeschlagen – bitte manuell: pct resize ${CT_ID} rootfs ${DISK}G"
+    fi
+  else
+    _cur_mem="$(qm config "$CT_ID" 2>/dev/null | awk -F': *' '/^memory:/{print $2; exit}')"
+    if [[ "$_cur_mem" =~ ^[0-9]+$ ]] && [[ "$_cur_mem" -lt "$RAM" ]]; then
+      qm set "$CT_ID" --memory "$RAM" 2>/dev/null \
+        || msg_warn "RAM-Anhebung auf ${RAM} MB fehlgeschlagen – bitte manuell: qm set ${CT_ID} --memory ${RAM} (wirkt nach VM-Neustart)."
+    fi
+    _cur_disk="$(qm config "$CT_ID" 2>/dev/null | sed -n 's/.*scsi0:.*size=\([0-9]\+\)G.*/\1/p' | head -n1)"
+    if [[ "$_cur_disk" =~ ^[0-9]+$ ]] && [[ "$_cur_disk" -lt "$DISK" ]]; then
+      qm resize "$CT_ID" scsi0 "${DISK}G" 2>/dev/null \
+        || msg_warn "Disk-Vergrößerung auf ${DISK} GB fehlgeschlagen – bitte manuell: qm resize ${CT_ID} scsi0 ${DISK}G"
+    fi
+  fi
+  unset _cur_mem _cur_disk 2>/dev/null || true
+fi
+
 if [[ -z "$STORAGE_ARG" ]]; then
   if pvesm status --storage local-lvm >/dev/null 2>&1; then
     STORAGE_ARG="local-lvm"
